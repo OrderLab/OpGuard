@@ -1,6 +1,7 @@
 # xor_signature.py
 
 import torch, numpy as np
+import base64
 import sys
 from opguard.utils.utils import placeholder_sig_from_meta
 
@@ -118,6 +119,80 @@ def _flat_word_signature(tensor: torch.Tensor, regions: int) -> torch.Tensor:
             acc = torch.cat((acc, torch.zeros((regions, 1), dtype=acc.dtype, device=raw.device)), dim=1)
         acc = torch.bitwise_xor(acc[:, 0::2], acc[:, 1::2])
     return acc[:, 0].to(torch.uint32)
+
+
+def xor_chunk_signature(tensor: torch.Tensor, chunk_bytes: int, native: bool = True) -> torch.Tensor:
+    """XOR of each fixed-size chunk of the tensor's flat little-endian bytes.
+
+    Returns int32[ceil(nbytes / chunk_bytes)] on the tensor's device (read as
+    uint32 on the host). Chunks are byte ranges [k*chunk_bytes, (k+1)*chunk_bytes)
+    of the flat buffer, zero-padded at the end, independent of shape, so XOR-
+    merging aligned chunks gives the fingerprint of their union (e.g. a row, a
+    flat-u32 region, or the whole tensor). Runs on the current stream; no sync.
+    """
+    if type(chunk_bytes) is not int or chunk_bytes < 4 or chunk_bytes % 4:
+        raise ValueError("chunk_bytes must be a positive multiple of 4")
+    raw = tensor.detach().resolve_conj().resolve_neg().contiguous().reshape(-1).view(torch.uint8)
+    nbytes = raw.numel()
+    if nbytes == 0:
+        return torch.zeros(0, dtype=torch.int32, device=raw.device)
+    if native and raw.is_cuda and _xor_reduce_cuda_ext is not None \
+            and hasattr(_xor_reduce_cuda_ext, "xor_reduce_segments_cuda"):
+        raw.record_stream(torch.cuda.current_stream(raw.device))
+        return _xor_reduce_cuda_ext.xor_reduce_segments_cuda(raw, chunk_bytes)
+    # Fallback (no native segmented kernel): ~log2(words per chunk) passes and
+    # temporary memory about the size of the tensor.
+    if raw.storage_offset() % 4:
+        raw = raw.clone()                 # int32 view needs a 4-byte aligned start
+    pad = (-nbytes) % chunk_bytes
+    if pad:
+        raw = torch.cat((raw, torch.zeros(pad, dtype=torch.uint8, device=raw.device)))
+    # int32 XOR is supported on CUDA; the bits are the little-endian u32 words.
+    acc = raw.view(torch.int32).reshape(-1, chunk_bytes // 4)
+    while acc.shape[1] > 1:
+        if acc.shape[1] % 2:
+            acc = torch.cat((acc, torch.zeros((acc.shape[0], 1), dtype=acc.dtype, device=acc.device)), dim=1)
+        acc = torch.bitwise_xor(acc[:, 0::2], acc[:, 1::2])
+    return acc[:, 0]
+
+
+VECTOR_SCHEME = "lastdim-u32le-v1"
+
+
+def xor_vector_stats(tensor: torch.Tensor, native: bool = True) -> dict:
+    """Per-vector fingerprints of the last dimension, as entries for a tensor's stats.
+
+    Format lastdim-u32le-v1 (docs/RLAlignment.md): vector k is the byte range
+    [k*vector_bytes, (k+1)*vector_bytes) of the flat little-endian buffer, where
+    vector_bytes = shape[-1] * element_size (a 0-dim tensor is one vector of one
+    element), and its fingerprint is the XOR of its 32-bit words. XOR-merging
+    consecutive vectors gives the flat-u32-le-v1 XOR of their byte range.
+
+    Returns {"xor_vectors": {...}}, whose "data" is still an int32[count] tensor on
+    the tensor's device (no host read here: encode_xor_vectors() makes it base64
+    where summaries are materialized), or {"xor_vectors_skipped": reason}.
+    """
+    if _is_meta_like(tensor):
+        return {"xor_vectors_skipped": "meta"}
+    if tensor.numel() == 0:
+        return {"xor_vectors_skipped": "empty"}
+    vector_bytes = (tensor.shape[-1] if tensor.dim() else 1) * tensor.element_size()
+    if vector_bytes % 4:
+        return {"xor_vectors_skipped": "vector_bytes_not_multiple_of_4"}
+    data = xor_chunk_signature(tensor, vector_bytes, native=native)
+    return {"xor_vectors": {"scheme": VECTOR_SCHEME, "vector_bytes": vector_bytes,
+                            "count": data.numel(), "encoding": "base64-u32le", "data": data}}
+
+
+def encode_xor_vectors(vectors: dict) -> dict:
+    """Materialize an xor_vectors object: its tensor becomes the base64 string of
+    count little-endian uint32 values. This is the host read, so it belongs where
+    summaries are finalized (the background writer), never on the operator's path."""
+    data = vectors.get("data")
+    if not torch.is_tensor(data):
+        return vectors
+    raw = data.detach().cpu().contiguous().numpy().astype("<i4", copy=False).tobytes()
+    return {**vectors, "data": base64.b64encode(raw).decode("ascii")}
 
 
 def xor_signature(

@@ -113,6 +113,12 @@ I/O budgets are not part of protocol v1.
 
 ### Diagnostic fingerprints
 
+Opt-in per-vector fingerprints (`OPGUARD_XOR_ROWS=1`, written as
+`stats.xor_vectors` in the `lastdim-u32le-v1` format), the RL harness records and
+the `vectors.*` / `rl.*` fact actions are described in [RLAlignment.md](RLAlignment.md).
+Those actions, and `find_events`, are read-only harness tools over exports and
+record files, not backend actions of `python -m opguard.tools`.
+
 New captures default to four `uint32` XOR fingerprints per tensor (16 bytes).
 `OPGUARD_XOR_REGIONAL` selects 1–64 regions; unset means 4, and 0 is a legacy
 alias for 1. This setting affects diagnostic summaries, not explicit low-level
